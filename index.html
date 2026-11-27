@@ -5642,6 +5642,80 @@ const PLAN_TIPOS = { fat: { chave: "fatplan", nome: "Faturamento bruto", re: /^F
 const planKey = (tipo, eid) => `${PLAN_TIPOS[tipo].chave}:${eid}`;
 const planDe = (tipo, eid) => eid ? memo(`${tipo}plan${eid}`, () => DB.ler_config(planKey(tipo, eid), null)) : null;
 const fatPlanDe = eid => planDe("fat", eid);
+// --------------------------------------------------------------------------- lançamentos manuais de faturamento bruto / resultado líquido
+// Ficam à parte da planilha: importar uma planilha nova não apaga o que foi lançado à mão.
+// Um lançamento manual do mesmo mês e da mesma origem vale no lugar do valor da planilha.
+const manKey = (tipo, eid) => `${tipo === "fat" ? "fatman" : "resman"}:${eid}`;
+const manDe = (tipo, eid) => eid ? (DB.ler_config(manKey(tipo, eid), []) || []) : [];
+function planCompleto(tipo, eid) {
+  if (!eid) return null;
+  return memo(`plancomp${tipo}${eid}`, () => {
+    const base = planDe(tipo, eid), man = manDe(tipo, eid);
+    if (!base && !man.length) return null;
+    const emp = empresasTodas().find(e => e.id === eid);
+    const p = base ? JSON.parse(JSON.stringify(base)) : { arquivo: "", aba: "", em: null, linhas: [], semPlanilha: true,
+      origens: [{ chave: "propria", nome: norm(nomeEmp(emp)).split(" ")[0] || "Próprio", nomeBase: "", pct: 100 }] };
+    for (const m of man) {
+      let o = m.origem === "propria" ? p.origens[0] : p.origens.find(x => x.chave !== "propria" && [x.nome, x.nomeBase].some(n => n && norm(n) === norm(m.origem)));
+      if (!o) { o = { chave: `m${p.origens.length}`, nome: m.origem, nomeBase: m.origem, pct: m.pct ?? null }; p.origens.push(o); }
+      else if (o.pct == null && m.pct != null) o.pct = m.pct;
+      p.linhas = p.linhas.filter(l => !(l.o === o.chave && l.d === m.d));
+      p.linhas.push({ d: m.d, o: o.chave, v: m.v || 0, b: m.b ?? null, manual: 1 });
+    }
+    p.nManual = man.length;
+    return p;
+  });
+}
+function dialogoLancamentoManual(emp, edit = null) {
+  const consNomes = () => uniq(["fat", "res"].flatMap(t => { const p = planCompleto(t, emp.id); return p ? p.origens.filter(o => o.chave !== "propria").map(o => o.nome) : []; })).sort();
+  const pctDe = nome => { for (const t of ["fat", "res"]) { const p = planCompleto(t, emp.id); const o = p && p.origens.find(x => norm(x.nome) === norm(nome)); if (o && o.pct != null) return o.pct; } return null; };
+  const [Y, M] = ymd(hoje());
+  if (edit) { const [y, m] = ymd(fromIso(edit.d)); Object.assign(S.w, { lm_tipo: edit.tipo, lm_mes: m, lm_ano: y, lm_orig: edit.origem === "propria" ? "propria" : edit.origem, lm_nome: "", lm_pct: edit.pct ?? null, lm_v: edit.v, lm_b: edit.b ?? null, _lm_ant: undefined }); }
+  else Object.assign(S.w, { lm_tipo: S.w.lu_tab === 2 ? "res" : "fat", lm_mes: M, lm_ano: Y, lm_orig: "propria", lm_nome: "", lm_pct: null, lm_v: null, lm_b: null, _lm_ant: undefined });
+  abrirDialogo(edit ? "Editar lançamento" : "Lançar faturamento ou resultado", () => {
+    const nomes = consNomes();
+    if (S.w.lm_orig !== "propria" && S.w.lm_orig !== "__novo" && !nomes.includes(S.w.lm_orig)) nomes.push(S.w.lm_orig);
+    let h = `<div class="cap">Valores de ${esc(nomeEmp(emp))}. O lançamento vale para o mês inteiro; se a planilha importada já tiver esse mês e essa origem, o valor lançado aqui fica no lugar.</div>`;
+    h += `<div class="row">${W.seg("lm_tipo", ["fat", "res"], { label: "O que é", fmt: k => k === "fat" ? "Faturamento bruto" : "Resultado líquido" })}</div>`;
+    h += `<div class="fgrid">${W.select("lm_mes", [...Array(12).keys()].map(i => i + 1), { label: "Mês", fmt: k => MESES[k - 1].replace(/^./, x => x.toUpperCase()) })}${W.select("lm_ano", [Y - 3, Y - 2, Y - 1, Y, Y + 1], { label: "Ano" })}</div>`;
+    h += `<div class="fgrid">${W.select("lm_orig", ["propria", ...nomes, "__novo"], { label: "Origem", fmt: k => k === "propria" ? `${nomeEmp(emp)} (próprio)` : k === "__novo" ? "Outro consórcio…" : `${k}${pctDe(k) != null ? ` · ${pct(pctDe(k), 0)}` : ""}` })}
+      ${S.w.lm_orig === "__novo" ? W.text("lm_nome", { label: "Nome do consórcio (como no cadastro)" }) : "<div></div>"}</div>`;
+    const ehCons = S.w.lm_orig !== "propria";
+    if (S.w._lm_ant !== S.w.lm_orig) { if (S.w._lm_ant !== undefined || S.w.lm_pct == null) S.w.lm_pct = S.w.lm_orig === "__novo" || !ehCons ? null : pctDe(S.w.lm_orig); S.w._lm_ant = S.w.lm_orig; }
+    if (ehCons) h += `<div class="fgrid">${W.num("lm_pct", { label: "Participação da empresa (%)", step: "0.01" })}${W.num("lm_b", { label: "Valor do consórcio inteiro (100%) · opcional", step: "0.01" })}</div>`;
+    h += `<div class="fgrid">${W.num("lm_v", { label: ehCons ? "Valor da parte da empresa (em branco: calcula pelo %)" : "Valor", step: "0.01" })}<div></div></div>`;
+    const comp = `${S.w.lm_ano}-${p2(S.w.lm_mes)}-01`, orig = S.w.lm_orig === "__novo" ? txt(S.w.lm_nome) : S.w.lm_orig;
+    const base = planDe(S.w.lm_tipo, emp.id), oB = base && orig && (orig === "propria" ? base.origens[0] : base.origens.find(o => o.chave !== "propria" && [o.nome, o.nomeBase].some(n => n && norm(n) === norm(orig))));
+    const lB = oB && base.linhas.find(l => l.o === oB.chave && l.d === comp);
+    if (lB && !(edit && edit.d === comp && edit.origem === orig && edit.tipo === S.w.lm_tipo)) h += W.msg("warn", `A planilha importada tem ${brl(lB.v)} neste mês para esta origem. O valor lançado aqui fica no lugar.`);
+    h += `<div class="row" style="justify-content:space-between;margin-top:12px"><span class="row" style="margin:0">${edit ? W.btn("Excluir lançamento", () => {
+      if (!confirm("Excluir este lançamento?")) return;
+      const ls = manDe(edit.tipo, emp.id).filter(x => x.id !== edit.id); DB.gravar_config(manKey(edit.tipo, emp.id), ls); S.dialog = null; toast("Lançamento excluído."); rerun(); }, { kind: "tert lnk-red" }) : ""}</span>
+      <span class="row" style="margin:0">${W.btn("Cancelar", fecharDialogo)}${W.btn("Salvar", () => {
+        const orig = S.w.lm_orig === "__novo" ? txt(S.w.lm_nome) : S.w.lm_orig, comp = `${S.w.lm_ano}-${p2(S.w.lm_mes)}-01`;
+        if (!orig) return toast("Informe o nome do consórcio.");
+        const pc = ehCons ? (S.w.lm_pct === "" || S.w.lm_pct == null ? null : +S.w.lm_pct) : 100, b = ehCons && S.w.lm_b !== "" && S.w.lm_b != null ? r2(+S.w.lm_b) : null;
+        let v = S.w.lm_v === "" || S.w.lm_v == null ? null : r2(+S.w.lm_v);
+        if (v == null && b != null && pc != null) v = r2(b * pc / 100);
+        if (v == null || !isFinite(v)) return toast(ehCons ? "Informe o valor da parte da empresa, ou o valor do consórcio e o %." : "Informe o valor.");
+        const tipo = S.w.lm_tipo, novo = { id: edit && edit.tipo === tipo ? edit.id : `${Date.now()}${Math.floor(Math.random() * 1000)}`, d: comp, origem: orig, pct: pc, v, b, por: usuario_atual().email, em: agora() };
+        if (edit && edit.tipo !== tipo) DB.gravar_config(manKey(edit.tipo, emp.id), manDe(edit.tipo, emp.id).filter(x => x.id !== edit.id));
+        const ls = manDe(tipo, emp.id).filter(x => x.id !== novo.id && !(x.d === comp && norm(x.origem) === norm(orig)));
+        ls.push(novo); ls.sort((a, c) => a.d.localeCompare(c.d)); DB.gravar_config(manKey(tipo, emp.id), ls);
+        S.dialog = null; toast("Lançamento salvo."); rerun();
+      }, { kind: "primary", icon: "save" })}</span></div>`;
+    return h;
+  }, { sm: true });
+}
+function blocoLancamentosManuais(emp) {
+  const ls = ["fat", "res"].flatMap(t => manDe(t, emp.id).map(m => Object.assign({ tipo: t }, m)));
+  if (!ls.length) return "";
+  const ed = podeEditar();
+  const rows = ls.sort((a, b) => b.d.localeCompare(a.d)).map(m => ({ _m: m, "O que é": m.tipo === "fat" ? "Faturamento bruto" : "Resultado líquido", "Mês": dmy(fromIso(m.d)).slice(3),
+    Origem: m.origem === "propria" ? `${nomeEmp(emp)} (próprio)` : `${m.origem}${m.pct != null ? ` · ${pct(m.pct, 0)}` : ""}`, "Valor do consórcio": m.b, Valor: m.v, "Lançado por": `${m.por || ""} · ${dtBR(m.em)}` }));
+  return W.exp("lu_man", `Lançamentos manuais de ${nomeEmp(emp)} (${ls.length})`, () => tabela("lu_man_t", rows, ["O que é", "Mês", "Origem", "Valor do consórcio", "Valor", "Lançado por"],
+    { moedas: ["Valor do consórcio", "Valor"], selecionavel: false, titulo: "Lançamentos manuais", abrir: ed ? r => dialogoLancamentoManual(emp, r._m) : null }).html + (ed ? `<div class="cap">Clique num lançamento para editar ou excluir.</div>` : ""), false);
+}
 function lerPlanilhaFaturamento(abas) {
   const out = [];
   const nomeLimpo = s => String(s || "").replace(/\s*\d+(?:[.,]\d+)?\s*%\s*$/, "").trim();
@@ -5690,11 +5764,17 @@ function lerPlanilhaFaturamento(abas) {
   }
   return out;
 }
+const ACEITA_PLAN = ".xlsx,.xlsm,.xls,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet,application/vnd.ms-excel,application/vnd.ms-excel.sheet.macroEnabled.12";
+// botão de arquivo feito com <label>: o próprio navegador abre a janela de escolha (funciona em qualquer navegador, inclusive no celular)
+const botaoArquivo = (rot, accept, fn, o = {}) => `<label class="btn${o.kind ? " " + o.kind : ""}" ${o.title ? `title="${esc(o.title)}"` : ""} style="margin:0">${o.icon ? ic(o.icon) : ""}${esc(rot)}<input type="file" accept="${esc(accept)}" data-f="${act(fn)}" style="display:none"></label>`;
 function escolherPlanilhaFaturamento() {
   const inp = document.createElement("input");
-  inp.type = "file"; inp.accept = ".xlsx,.xlsm,.xls";
-  inp.onchange = async () => {
-    const f = inp.files[0]; if (!f) return;
+  inp.type = "file"; inp.accept = ACEITA_PLAN; inp.style.display = "none"; document.body.appendChild(inp);
+  inp.onchange = () => { const f = inp.files[0]; inp.remove(); if (f) lerArquivoFaturamento(f); };
+  inp.click();
+}
+async function lerArquivoFaturamento(f) {
+  if (!/\.(xlsx|xlsm|xls)$/i.test(f.name)) return toast(`"${f.name}" não é uma planilha do Excel (.xlsx).`);
     await ocupado("Lendo planilha…", async () => {
       const bytes = new Uint8Array(await f.arrayBuffer());
       const wb = XLSX.read(bytes, { type: "array", cellDates: false });
@@ -5710,8 +5790,6 @@ function escolherPlanilhaFaturamento() {
       S.fpl = { arquivo: f.name, lidas };
       abrirDialogo("Importar planilha de faturamento / resultado", dialogoImportarFaturamento, { wide: true });
     });
-  };
-  inp.click();
 }
 function dialogoImportarFaturamento() {
   const P = S.fpl, emps = empresasPermitidas().filter(e => e.tipo !== "Consórcio");
@@ -5729,6 +5807,8 @@ function dialogoImportarFaturamento() {
       ["Origem", "Na planilha", "Participação", "Valor do consórcio", "Parte da empresa", "Meses"], { moedas: ["Valor do consórcio", "Parte da empresa"], selecionavel: false }).html;
     const lc = p.linhas.filter(l => l.calc);
     if (lc.length) h += W.msg("warn", `Na planilha, ${plural(lc.length, "mês tem", "meses têm")} valor do consórcio mas a parte da empresa está em branco: ${esc(lc.map(l => `${p.origens.find(o => o.chave === l.o).nome} ${dmy(fromIso(l.d)).slice(3)} (${brl(l.b)})`).join("; "))}. Importei como está (zerado); se for esquecimento, corrija a planilha e importe de novo.`);
+    const nm = manDe(p.tipo, S.w[`fpl_emp_${i}`]).length;
+    if (nm) h += `<div class="cap">Esta empresa tem ${plural(nm, "lançamento manual", "lançamentos manuais")} de ${PLAN_TIPOS[p.tipo].nome.toLowerCase()}: eles continuam valendo por cima da planilha.</div>`;
     const ja = planDe(p.tipo, S.w[`fpl_emp_${i}`]);
     if (ja) h += W.msg("warn", `Substitui o ${nomeT.toLowerCase()} já importado para ${esc(nomeEmp(emps.find(e => e.id === S.w[`fpl_emp_${i}`])))} (${esc(ja.arquivo)}).`);
     h += `</div>`;
@@ -5810,7 +5890,7 @@ function notaNomeCons(nomePlan, cons) {
 // nomes de consórcio que aparecem nas planilhas importadas (para ligar à mão quando o nome não bater)
 function nomesConsPlanilhas() {
   const out = new Set();
-  for (const e of empresasTodas().filter(x => x.tipo !== "Consórcio")) for (const t of ["fat", "res"]) { const p = planDe(t, e.id); if (p) for (const o of p.origens) if (o.chave !== "propria") out.add(o.nome); }
+  for (const e of empresasTodas().filter(x => x.tipo !== "Consórcio")) for (const t of ["fat", "res"]) { const p = planCompleto(t, e.id); if (p) for (const o of p.origens) if (o.chave !== "propria") out.add(o.nome); }
   return [...out].sort();
 }
 function planConsorcio(cons, tipo) {
@@ -5818,7 +5898,7 @@ function planConsorcio(cons, tipo) {
     const nota = o => Math.max(...[o.nome, o.nomeBase].filter(n => n).map(n => notaNomeCons(n, cons)), 0);
     const fontes = [];
     for (const e of empresasTodas().filter(x => x.tipo !== "Consórcio")) {
-      const p = planDe(tipo, e.id); if (!p) continue;
+      const p = planCompleto(tipo, e.id); if (!p) continue;
       const cand = p.origens.filter(x => x.chave !== "propria").map(x => [x, nota(x)]).filter(x => x[1] > 0).sort((a, b) => b[1] - a[1]);
       const o = cand.length ? cand[0][0] : null; if (!o) continue;
       const ls = p.linhas.filter(l => l.o === o.chave);
@@ -5856,18 +5936,21 @@ function planConsorcio(cons, tipo) {
 function paginaLucro() {
   const es = escopo(), emp = es.empresa, [, , ptxt] = periodo();
   const propria = emp && emp.tipo !== "Consórcio", cons = emp && emp.tipo === "Consórcio" && !es.consolidado ? emp : null;
-  const fp = propria ? planDe("fat", emp.id) : cons ? planConsorcio(cons, "fat") : null, rp = propria ? planDe("res", emp.id) : cons ? planConsorcio(cons, "res") : null;
-  if ((fp || rp) && !["Planilha", "Extratos"].includes(S.w.lu_fonte)) S.w.lu_fonte = "Planilha";
-  const usaPlan = !!(fp || rp) && S.w.lu_fonte === "Planilha";
-  const botoes = podeEditar() && propria ? W.btn("Modelo de resultado líquido", () => baixarModeloResultado(emp), { icon: "download", title: "Planilha no mesmo formato da de faturamento, com os consórcios e % já preenchidos" })
-    + W.btn("Importar planilha", escolherPlanilhaFaturamento, { icon: "upload2", title: "Pasta com o faturamento bruto e/ou o resultado líquido da empresa e a participação nos consórcios (uma aba por empresa)" }) : "";
+  const fp = propria ? planCompleto("fat", emp.id) : cons ? planConsorcio(cons, "fat") : null, rp = propria ? planCompleto("res", emp.id) : cons ? planConsorcio(cons, "res") : null;
+  const usaPlan = !!(fp || rp);
+  const botoes = podeEditar() && propria ? W.btn("Lançar manualmente", () => dialogoLancamentoManual(emp), { icon: "plus", title: "Lançar o faturamento bruto ou o resultado líquido de um mês" }) + W.btn("Modelo de resultado líquido", () => baixarModeloResultado(emp), { icon: "download", title: "Planilha no mesmo formato da de faturamento, com os consórcios e % já preenchidos" })
+    + botaoArquivo("Importar planilha", ACEITA_PLAN, fs => lerArquivoFaturamento(fs[0]), { icon: "upload2", title: "Pasta com o faturamento bruto e/ou o resultado líquido da empresa e a participação nos consórcios (uma aba por empresa)" }) : "";
   const sub = usaPlan && cons ? `Valores integrais (100%) do consórcio ${nomeEmp(emp)}, puxados das planilhas importadas nas consorciadas. Cada importação na Exata ou na Monjardim já atualiza aqui.`
-    : usaPlan ? `Levantamento de ${nomeEmp(emp)} pelas planilhas importadas: o valor próprio mais a parte dela em cada consórcio, no percentual da planilha.`
+    : propria ? `Levantamento de ${nomeEmp(emp)} pelas planilhas importadas e pelos lançamentos manuais: o valor próprio mais a parte dela em cada consórcio. Não usa o extrato bancário.`
     : es.membro && es.ids.length > 1 ? `Faturamento bruto menos custos de obra, despesas administrativas e encargos financeiros (regime de caixa). Os consórcios entram pela participação de ${nomeEmp(es.empresa)} em cada um.` : "Faturamento bruto menos custos de obra, despesas administrativas e encargos financeiros, período a período (regime de caixa).";
   let h = W.head("Gestão", "Faturamento Bruto e Resultado Líquido", sub, botoes);
-  h += fbar(W.seg("lu_ag", ["Mês", "Trimestre", "Ano"]) + (fp || rp ? W.seg("lu_fonte", ["Planilha", "Extratos"], { label: "Fonte", fmt: x => x === "Planilha" ? "Planilhas importadas" : "Extratos bancários" }) : ""), esc(ptxt));
+  h += fbar(W.seg("lu_ag", ["Mês", "Trimestre", "Ano"]), esc(ptxt));
   if (cons) h += vinculoConsorcioHtml(cons, fp || rp);
-  return h + (usaPlan ? lucroPlanilhas(emp, fp, rp) : lucroExtratos());
+  if (!emp) return h;
+  if (usaPlan) return h + lucroPlanilhas(emp, fp, rp);
+  if (cons) return h;
+  return h + W.empty("Comece pelo faturamento e pelo resultado", [["Importe a planilha", "Botão Importar planilha: a pasta com o faturamento bruto e/ou o resultado líquido de cada empresa, com a participação nos consórcios."],
+    ["Ou lance à mão", "Botão Lançar manualmente: o valor do mês, próprio ou de um consórcio (com o %)."], ["Acompanhe", "Comparativo, composição por origem e crescimento período a período, só desta empresa."]]);
 }
 
 function vinculoConsorcioHtml(cons, achado) {
@@ -5886,7 +5969,8 @@ function lucroPlanilhas(emp, fp, rp) {
   const noP = tudo.filter(x => noPeriodo(x.d, ini, fim));
   let h = "";
   const ehCons = (fp || rp).modo === "consorcio";
-  const arqs = ehCons ? [] : [fp && `faturamento bruto: <b>${esc(fp.arquivo)}</b> (aba ${esc(fp.aba)}, ${esc(dtBR(fp.em))})`, rp && `resultado líquido: <b>${esc(rp.arquivo)}</b> (aba ${esc(rp.aba)}, ${esc(dtBR(rp.em))})`].filter(x => x);
+  const fonte = (p, rot) => !p ? null : `${rot}: ${p.semPlanilha ? "só lançamentos manuais" : `<b>${esc(p.arquivo)}</b> (aba ${esc(p.aba)}, ${esc(dtBR(p.em))})`}${!p.semPlanilha && p.nManual ? ` + ${plural(p.nManual, "lançamento manual", "lançamentos manuais")}` : ""}`;
+  const arqs = ehCons ? [] : [fonte(fp, "faturamento bruto"), fonte(rp, "resultado líquido")].filter(x => x);
   if (ehCons) {
     const fts = uniq([fp, rp].filter(x => x).flatMap(p => p.fontes.map(f => `${PLAN_TIPOS[p === fp ? "fat" : "res"].nome.toLowerCase()} de <b>${esc(f.empresa)}</b> (coluna ${esc(f.coluna)}${f.pct != null ? ` · ${pct(f.pct, 0)}` : ""})`)));
     h += W.msg("info", `Valores integrais do consórcio, puxados de: ${fts.join(" · ")}. O valor cheio vem do bloco do consórcio na planilha; sem ele, é calculado pela parte da consorciada ÷ o percentual dela.`);
@@ -5894,7 +5978,7 @@ function lucroPlanilhas(emp, fp, rp) {
     if (dv.length) h += W.msg("warn", `As planilhas das consorciadas não batem no valor cheio do consórcio em ${plural(dv.length, "mês", "meses")}: ${esc(dv.slice(0, 6).join("; "))}${dv.length > 6 ? "…" : ""}. Usei o primeiro valor.`);
     const cl = [fp, rp].filter(x => x).flatMap(p => p.calculados);
     if (cl.length) h += `<div class="cap">Calculado pela parte da consorciada (sem o valor cheio na planilha): ${esc(cl.slice(0, 8).join("; "))}${cl.length > 8 ? "…" : ""}.</div>`;
-  } else h += W.msg("info", `Planilhas de ${esc(nome)} · ${arqs.join(" · ")}. ${S.w.g_cc && S.w.g_cc !== "todos" ? "O filtro de centro de custo não se aplica: as planilhas não separam por obra." : ""}`);
+  } else h += W.msg("info", `Dados de ${esc(nome)} · ${arqs.join(" · ")}. ${S.w.g_cc && S.w.g_cc !== "todos" ? "O filtro de centro de custo não se aplica: as planilhas não separam por obra." : ""}`);
   if (!noP.length) return h + W.msg("info", `Nada nas planilhas no período (${ptxt}).`) + blocoPlanilhasImportadas(emp, fp, rp);
   // série por período (inclui o histórico todo para o comparativo com o ano anterior)
   const serie = new Map();
@@ -5914,8 +5998,8 @@ function lucroPlanilhas(emp, fp, rp) {
   const ult = rows[rows.length - 1], pen = rows.length > 1 ? rows[rows.length - 2] : null;
   const [aba, tabs] = W.tabs("lu_tab", ["Comparativo", "Faturamento bruto", "Resultado líquido", "Crescimento"]);
   h += tabs;
-  const faltaRes = () => ehCons ? W.msg("warn", `Ainda não há resultado líquido deste consórcio: ele aparece quando a planilha de resultado da Exata ou da Monjardim (com a coluna do consórcio) for importada.`) : W.msg("warn", `Ainda não há planilha de resultado líquido de ${esc(nome)}. Baixe o modelo (botão <b>Modelo de resultado líquido</b>, já com os consórcios e percentuais da planilha de faturamento), preencha e importe pelo <b>Importar planilha</b>.`);
-  const faltaFat = () => ehCons ? W.msg("warn", `Ainda não há faturamento deste consórcio nas planilhas das consorciadas.`) : W.msg("warn", `Ainda não há planilha de faturamento bruto de ${esc(nome)}. Importe pelo <b>Importar planilha</b>.`);
+  const faltaRes = () => ehCons ? W.msg("warn", `Ainda não há resultado líquido deste consórcio: ele aparece quando a planilha de resultado da Exata ou da Monjardim (com a coluna do consórcio) for importada.`) : W.msg("warn", `Ainda não há planilha de resultado líquido de ${esc(nome)}. Baixe o modelo (botão <b>Modelo de resultado líquido</b>, já com os consórcios e percentuais da planilha de faturamento), preencha e importe pelo <b>Importar planilha</b>, ou use <b>Lançar manualmente</b>.`);
+  const faltaFat = () => ehCons ? W.msg("warn", `Ainda não há faturamento deste consórcio nas planilhas das consorciadas.`) : W.msg("warn", `Ainda não há faturamento bruto de ${esc(nome)}. Importe pelo <b>Importar planilha</b> ou use <b>Lançar manualmente</b>.`);
   if (aba === 0) {
     if (!rp) h += faltaRes(); if (!fp) h += faltaFat();
     h += W.kpis([["Faturamento bruto", fp ? brl(fat) : "—", ptxt], ["Resultado líquido", rp ? brl(res) : "—", ptxt], ["Margem líquida", marg != null ? pct(marg) : "—", "resultado ÷ faturamento"],
@@ -5960,7 +6044,7 @@ function blocoOrigens(emp, p, lp, ag, tipo, ptxt) {
   let series;
   if (S.w[`lu_det_${tipo}`] === "Por consórcio") {
     // ordem e cores fixas pelo faturamento de todo o histórico: o mesmo consórcio tem a mesma cor no faturamento e no resultado
-    const ref = fatPlanDe(emp.id) || p, nomeDe = (pl, k) => norm((pl.origens.find(o => o.chave === k) || {}).nome || "");
+    const ref = planCompleto("fat", emp.id) || p, nomeDe = (pl, k) => norm((pl.origens.find(o => o.chave === k) || {}).nome || "");
     const peso = new Map(); for (const l of ref.linhas) if (l.o !== "propria") { const n = nomeDe(ref, l.o); peso.set(n, (peso.get(n) || 0) + Math.abs(l.v)); }
     const cons = ords.filter(k => k !== "propria").sort((a, b) => (peso.get(nomeDe(p, b)) ?? Math.abs(totO(b)) / 1e9) - (peso.get(nomeDe(p, a)) ?? Math.abs(totO(a)) / 1e9));
     const top = cons.slice(0, cons.length > 7 ? 6 : 7), resto = cons.slice(top.length);
@@ -6054,12 +6138,13 @@ function blocoCrescimento(emp, fp, rp, serie, rows, ag, ptxt) {
   h += `<div class="cap">O ano em andamento é comparado com o mesmo intervalo do ano anterior (ex.: jan–out × jan–out), para não comparar um ano incompleto com um inteiro. Esta aba usa todo o histórico da planilha, independente do período escolhido no topo; a tabela por ${agTxt} segue o período.</div>`;
   return h;
 }
-function blocoPlanilhasImportadas(emp, fp, rp) {
-  if ((fp || rp) && (fp || rp).modo === "consorcio") return "";
+function blocoPlanilhasImportadas(emp, fp0, rp0) {
+  if ((fp0 || rp0) && (fp0 || rp0).modo === "consorcio") return "";
+  const fp = planDe("fat", emp.id), rp = planDe("res", emp.id), man = blocoLancamentosManuais(emp);
   const ls = [["fat", fp], ["res", rp]].filter(x => x[1]);
-  if (!ls.length) return "";
+  if (!ls.length) return man;
   return W.exp("lu_plan_imp", `Planilhas importadas de ${nomeEmp(emp)} (${ls.length})`, `<div class="tcard"><table class="tb"><thead><tr><th>Tipo</th><th>Arquivo</th><th>Aba</th><th class="n">Meses</th><th>Importado em</th><th>Por</th><th></th></tr></thead><tbody>${ls.map(([t, p]) => `<tr><td>${PLAN_TIPOS[t].nome}</td><td>${esc(p.arquivo)}</td><td>${esc(p.aba)}</td><td class="n">${uniq(p.linhas.map(l => l.d)).length}</td><td>${esc(dtBR(p.em))}</td><td>${esc(p.por || "")}</td>
-    <td class="nw">${podeEditar() ? W.btn("Excluir", () => confirmarExclusao(`Excluir a planilha de ${PLAN_TIPOS[t].nome.toLowerCase()} de ${nomeEmp(emp)}?`, () => { DB.executar("DELETE FROM config WHERE chave=?", [planKey(t, emp.id)]); toast("Planilha excluída."); }), { kind: "tert lnk-red" }) : ""}</td></tr>`).join("")}</tbody></table></div>`, false);
+    <td class="nw">${podeEditar() ? W.btn("Excluir", () => confirmarExclusao(`Excluir a planilha de ${PLAN_TIPOS[t].nome.toLowerCase()} de ${nomeEmp(emp)}?`, () => { DB.executar("DELETE FROM config WHERE chave=?", [planKey(t, emp.id)]); toast("Planilha excluída."); }), { kind: "tert lnk-red" }) : ""}</td></tr>`).join("")}</tbody></table></div>`, false) + man;
 }
 
 // --------------------------------------------------------------------------- pelos extratos bancários (regime de caixa)

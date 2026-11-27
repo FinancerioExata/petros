@@ -2616,7 +2616,6 @@ async function baixarRel(rel, nome, tipo) {
   });
 }
 function baixar(nome, bytes, mime = "application/octet-stream") {
-  if (typeof NUVEM !== "undefined" && NUVEM.on) NUVEM.acao("exportou arquivo", nome, S.w.g_emp || null);
   const url = URL.createObjectURL(new Blob([bytes], { type: mime }));
   const a = document.createElement("a");
   a.href = url; a.download = nome.replace(/[\\/:*?"<>|]/g, "-");
@@ -3641,7 +3640,7 @@ const NUVEM = (() => {
     return [data.user.id, ""];
   }
   async function sairNuvem() {
-    try { if (perfil) { await enviar(); acao("saiu"); } } catch (e) { /* nada */ }
+    try { if (perfil) await enviar(); } catch (e) { /* nada */ }
     if (canal) { sb.removeChannel(canal); canal = null; }
     perfil = null; perfis = new Map();
     await sb.auth.signOut();
@@ -3967,11 +3966,11 @@ function paginas() {
   }
   return g;
 }
-window.addEventListener("hashchange", () => { S.msOpen = null; window.scrollTo(0, 0); if (NUVEM.on && S.usuario) NUVEM.acao("abriu tela", location.hash.slice(1) || "inicial", S.w.g_emp || null); rerun(); });
+window.addEventListener("hashchange", () => { S.msOpen = null; window.scrollTo(0, 0); rerun(); });
 
 function topo() {
   const u = usuario_atual(), ps = empresasPermitidas(), e = empresaAtual();
-  S.watch.g_emp = v => { lsSet("petros_emp", v); if (NUVEM.on) NUVEM.acao("trocou de empresa", nomeEmp(empresasTodas().find(x => x.id === v)), v); S.w.g_cons = false; S.w.g_cc = "todos"; S.conc = {}; S.selecao = { dda: new Set(), ext: new Set() }; };
+  S.watch.g_emp = v => { lsSet("petros_emp", v); S.w.g_cons = false; S.w.g_cc = "todos"; S.conc = {}; S.selecao = { dda: new Set(), ext: new Set() }; };
   let empSel = "";
   if (ps.length) empSel = `<div class="tb-emp"><span class="tl">Empresa</span>${W.select("g_emp", ps.map(x => x.id), { fmt: id => { const x = ps.find(y => y.id === id); return `${nomeEmp(x)} · ${cnpj_fmt(x.cnpj)}${x.tipo === "Consórcio" ? " (consórcio)" : ""}`; } })}</div>`;
   const cs = consorciosDa(e);
@@ -4201,7 +4200,7 @@ function enviarCopiaNuvem() {
       try {
         await NUVEM.enviar();
         const n = await NUVEM.enviarCopia(new Uint8Array(await f.arrayBuffer()), m => { const el = document.querySelector(".busy div"); if (el) el.textContent = `Enviando… ${m}`; });
-        await NUVEM.recarregar(); NUVEM.acao("enviou cópia para a nuvem", `${f.name} · ${n} registros`);
+        await NUVEM.recarregar();
         toast(`Cópia enviada: ${n} registros.`); rerun();
       } catch (e) { console.error(e); toast(`Não consegui enviar: ${e.message || e}`); }
     });
@@ -4215,15 +4214,15 @@ const ROT_TABELA = { config: "Configurações / planilhas", empresas: "Empresas"
   receitas_obra: "Receitas da obra", obra_despesas: "Despesas da obra", comentarios: "Comentários", status_manual: "Status alterados à mão", dda_arquivos: "Arquivos DDA", fechamentos: "Fechamentos", perfis: "Usuários e acessos" };
 function paginaHistorico() {
   if (!NUVEM.admin()) return W.msg("err", "Só o administrador vê esta tela.");
-  let h = W.head("Administração", "Histórico de ações", "Tudo o que cada pessoa fez no sistema, com dia e hora. Só você vê esta tela.", W.btn("Atualizar", () => { S.hist = null; rerun(); }, { icon: "refresh" }));
+  let h = W.head("Administração", "Histórico de ações", "Tudo o que cada pessoa lançou, editou ou excluiu, com dia e hora. Só você vê esta tela.", W.btn("Atualizar", () => { S.hist = null; rerun(); }, { icon: "refresh" }));
   const us = DB.usuarios(), es = empresasTodas(), [ini, fim] = periodo();
   const f = { de: ini != null ? `${iso(ini)}T00:00:00-03:00` : null, ate: fim != null ? `${iso(fim)}T23:59:59-03:00` : null, usuario: S.w.hi_us && S.w.hi_us !== "todos" ? S.w.hi_us : null,
-    empresa: S.w.hi_emp && S.w.hi_emp !== "todas" ? S.w.hi_emp : null, tabela: S.w.hi_tab && S.w.hi_tab !== "todas" ? S.w.hi_tab : null, tipo: S.w.hi_tipo === "Alterações nos dados" ? "dados" : S.w.hi_tipo === "Acessos, telas e exportações" ? "navegacao" : null, limite: 2000 };
+    empresa: S.w.hi_emp && S.w.hi_emp !== "todas" ? S.w.hi_emp : null, tabela: S.w.hi_tab && S.w.hi_tab !== "todas" ? S.w.hi_tab : null, tipo: "dados", limite: 2000 };
   const chave = JSON.stringify(f);
   h += fbar(`${W.select("hi_us", ["todos", ...us.map(u => u.id)], { label: "Pessoa", fmt: id => id === "todos" ? "Todas" : `${(us.find(u => u.id === id) || {}).nome || id}`, style: "flex:0 1 220px" })}
     ${W.select("hi_emp", ["todas", ...es.map(e => e.id)], { label: "Empresa", fmt: id => id === "todas" ? "Todas" : nomeEmp(es.find(e => e.id === id)), style: "flex:0 1 220px" })}
     ${W.select("hi_tab", ["todas", ...Object.keys(ROT_TABELA)], { label: "Onde", fmt: k => k === "todas" ? "Tudo" : ROT_TABELA[k], style: "flex:0 1 220px" })}
-    ${W.seg("hi_tipo", ["Tudo", "Alterações nos dados", "Acessos, telas e exportações"])}`, "período do filtro no topo");
+    ${W.seg("hi_acao", ["Tudo", "incluiu", "alterou", "excluiu"], { label: "Ação", fmt: k => ({ Tudo: "Tudo", incluiu: "Lançou", alterou: "Editou", excluiu: "Excluiu" })[k] })}`, "período do filtro no topo");
   if (!S.hist || S.hist.chave !== chave) {
     if (!S.hist || !S.hist.carregando || S.hist.chave !== chave) {
       S.hist = { chave, carregando: true, dados: null };
@@ -4233,13 +4232,14 @@ function paginaHistorico() {
   if (S.hist.erro) return h + W.msg("err", esc(S.hist.erro));
   if (S.hist.carregando) return h + W.msg("info", "Carregando o histórico…");
   const fmtV = o => o ? Object.entries(o).filter(([k]) => !["criado_em", "criado_por"].includes(k)).map(([k, v]) => `${k}: ${v == null ? "—" : typeof v === "object" ? JSON.stringify(v) : v}`).join(" · ") : "";
-  const rows = S.hist.dados.map(a => ({ "Data e hora": new Date(a.em).toLocaleString("pt-BR"), Pessoa: a.nome || a.email, Perfil: PERFIS_NUVEM[a.perfil === "admin" ? "master" : a.perfil] || a.perfil || "",
-    "Ação": a.acao, Onde: a.tabela ? ROT_TABELA[a.tabela] || a.tabela : "", Empresa: a.empresa_id ? nomeEmp(es.find(e => e.id === a.empresa_id)) || String(a.empresa_id) : "", Registro: a.registro || "",
-    Antes: fmtV(a.antes), Depois: a.tabela ? fmtV(a.depois) : a.detalhe || "" }));
-  h += W.kpis([["Ações", String(rows.length), rows.length >= 2000 ? "mostrando as 2.000 mais recentes" : ""], ["Pessoas", String(uniq(rows.map(r => r.Pessoa)).length), ""],
-    ["Alterações nos dados", String(S.hist.dados.filter(a => a.tabela).length), ""], ["Acessos e telas", String(S.hist.dados.filter(a => !a.tabela).length), ""]]);
+  const dadosH = S.hist.dados.filter(a => a.tabela && (!S.w.hi_acao || S.w.hi_acao === "Tudo" || a.acao === S.w.hi_acao));
+  const rows = dadosH.map(a => ({ "Data e hora": new Date(a.em).toLocaleString("pt-BR"), Pessoa: a.nome || a.email, Perfil: PERFIS_NUVEM[a.perfil === "admin" ? "master" : a.perfil] || a.perfil || "",
+    "Ação": ({ incluiu: "Lançou", alterou: "Editou", excluiu: "Excluiu" })[a.acao] || a.acao, Onde: a.tabela ? ROT_TABELA[a.tabela] || a.tabela : "", Empresa: a.empresa_id ? nomeEmp(es.find(e => e.id === a.empresa_id)) || String(a.empresa_id) : "", Registro: a.registro || "",
+    Antes: fmtV(a.antes), Depois: fmtV(a.depois) }));
+  h += W.kpis([["Ações", String(rows.length), S.hist.dados.length >= 2000 ? "mostrando as 2.000 mais recentes" : ""], ["Pessoas", String(uniq(rows.map(r => r.Pessoa)).length), ""],
+    ["Lançamentos", String(dadosH.filter(a => a.acao === "incluiu").length), ""], ["Edições", String(dadosH.filter(a => a.acao === "alterou").length), ""], ["Exclusões", String(dadosH.filter(a => a.acao === "excluiu").length), ""]]);
   h += tabela("hist_t", rows, ["Data e hora", "Pessoa", "Perfil", "Ação", "Onde", "Empresa", "Registro", "Antes", "Depois"], { selecionavel: false, titulo: "Histórico de ações", nome_base: "Historico_de_acoes", altura: 640, larguras: { Antes: 50, Depois: 60 } }).html;
-  return h + `<div class="cap">Alterações nos dados são gravadas pelo próprio banco (ninguém consegue apagar ou deixar de registrar). Acessos, telas abertas e exportações são registrados pelo aplicativo.</div>`;
+  return h + `<div class="cap">Gravado pelo próprio banco: ninguém consegue apagar ou deixar de registrar. Lançou: item novo · Editou: mostra o valor antes e depois · Excluiu: mostra o que foi apagado. Abrir telas, entrar e exportar não entram no histórico.</div>`;
 }
 
 // --------------------------------------------------------------------------- utilidades comuns às telas

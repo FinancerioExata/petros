@@ -155,14 +155,10 @@ begin
   return null;
 end $$;
 
--- ações que não mudam dados (entrar, sair, abrir tela, exportar) chegam por aqui
+-- entrar no sistema só atualiza o "último acesso" (o histórico guarda apenas lançamentos, edições e exclusões)
 create or replace function public.registrar_acao(acao text, detalhe text default null, empresa bigint default null) returns void language plpgsql security definer set search_path = public as $$
-declare p public.perfis;
 begin
-  select * into p from public.perfis where id = auth.uid();
-  if p.id is null then return; end if;
-  insert into public.auditoria(usuario, email, nome, perfil, tabela, acao, empresa_id, detalhe) values (p.id, p.email, p.nome, p.perfil, null, left(acao, 80), empresa, left(detalhe, 2000));
-  if acao = 'entrou' then update public.perfis set ultimo_acesso = now() where id = p.id; end if;
+  if acao = 'entrou' then update public.perfis set ultimo_acesso = now() where id = auth.uid(); end if;
 end $$;
 
 -- ------------------------------------------------------------------ segurança por linha (cada pessoa só recebe os CNPJs liberados)

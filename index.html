@@ -5014,17 +5014,24 @@ function paginaDDA() {
   const [ini, fim, ptxt] = periodo();
   let h = W.head("Conciliação", "Conferência DDA", `Boletos registrados no banco × contas a pagar em aberto · ${nomeEmp(e)} · ${cnpj_fmt(e.cnpj)}`);
   h += avisoConsolidado();
-  const drop = ed ? W.drop("Enviar os DDAs do banco (Excel ou PDF)", "Arraste aqui ou clique para escolher. Os títulos em aberto vêm do relatório Documentos a pagar importado na Conciliação Bancária.", ".xlsx,.xlsm,.xls,.csv,.pdf", fs => enviarDDA(fs, eid)) : "";
+  const drop = ed ? W.drop("Enviar os DDAs do banco (Excel ou PDF)", "Arraste aqui ou clique para escolher. Pode mandar junto o relatório Documentos a pagar do sistema de obras: os títulos em aberto saem dele.", ".xlsx,.xlsm,.xls,.csv,.pdf", fs => enviarDDA(fs, eid)) : "";
   let lista = "";
-  if (arqs && arqs.length) lista = arqs.map(a => `<div class="fc"><div><span class="tgf ${a.tipo === "dda" ? "dda" : "erro"}">${a.tipo === "dda" ? "DDA · " + esc(a.formato) : "NÃO USADO"}</span><b>${esc(a.nome)}</b><small>${a.tipo === "dda" ? `${esc(a.pagador)} · ${dm(a.periodo[0])} a ${dm(a.periodo[1])} · ${a.titulos.length} títulos` : esc(a.erro || "Não é um arquivo de DDA.")}</small></div>${ed ? W.btn("", () => { DB.executar("DELETE FROM dda_arquivos WHERE empresa_id=? AND nome=?", [eid, a.nome]); rerun(); }, { kind: "tert", icon: "x", title: "Remover arquivo" }) : ""}</div>`).join("") + (ed ? W.btn("Remover todos", () => confirmarExclusao("Remover todos os arquivos de DDA desta empresa?", () => DB.executar("DELETE FROM dda_arquivos WHERE empresa_id=?", [eid])), { kind: "tert" }) : "");
+  if (arqs && arqs.length) lista = arqs.map(a => `<div class="fc"><div><span class="tgf ${a.tipo === "dda" ? "dda" : a.tipo === "sys" ? "sys" : "erro"}">${a.tipo === "dda" ? "DDA · " + esc(a.formato) : a.tipo === "sys" ? "DOCUMENTOS A PAGAR" : "NÃO USADO"}</span><b>${esc(a.nome)}</b><small>${a.tipo === "dda" ? `${esc(a.pagador)} · ${dm(a.periodo[0])} a ${dm(a.periodo[1])} · ${a.titulos.length} títulos` : a.tipo === "sys" ? `${a.lancamentos.filter(l => !l.pago).length} título(s) em aberto · usado na conferência com o DDA` : esc(a.erro || "Não é um arquivo de DDA.")}</small></div>${ed ? W.btn("", () => { DB.executar("DELETE FROM dda_arquivos WHERE empresa_id=? AND nome=?", [eid, a.nome]); rerun(); }, { kind: "tert", icon: "x", title: "Remover arquivo" }) : ""}</div>`).join("") + (ed ? W.btn("Remover todos", () => confirmarExclusao("Remover todos os arquivos de DDA desta empresa?", () => DB.executar("DELETE FROM dda_arquivos WHERE empresa_id=?", [eid])), { kind: "tert" }) : "");
   const n = arqs ? arqs.length : 0;
   h += W.exp("dda_arq", n ? `Arquivos de DDA · ${n} enviado(s)` : "Arquivos de DDA", `<div class="cols2"><div>${drop}</div><div>${arqs === null ? '<div class="cap">Lendo arquivos…</div>' : lista || '<div class="cap">Os arquivos enviados ficam guardados nesta empresa.</div>'}</div></div>`, !n);
   if (arqs === null) return h + W.msg("info", "Lendo os arquivos…");
   const ddas = arqs.filter(a => a.tipo === "dda");
-  if (!ddas.length) return h + W.empty("Confira os boletos da semana", [["Baixe o DDA", "No banco, exporte a consulta DDA da conta em Excel ou PDF."], ["Importe as contas a pagar", "Envie o relatório Documentos a pagar na Conciliação Bancária."], ["Envie o DDA", "O cruzamento sai por vencimento, fornecedor, valor e número do documento."]]);
+  if (!ddas.length) return h + W.empty("Confira os boletos da semana", [["Baixe o DDA", "No banco, exporte a consulta DDA da conta em Excel ou PDF."], ["Envie o relatório", "O relatório Documentos a pagar do sistema de obras, aqui mesmo (ou o que já foi importado na Conciliação Bancária)."], ["Envie o DDA", "O cruzamento sai por vencimento, fornecedor, valor e número do documento."]]);
   const titular = e.razao, ids = [eid];
-  const sys = novoArquivo("Sistema", "sys", { empresa: titular, lancamentos: lancamentosDe(ids).filter(l => l.natureza === "pagar" && l.venc != null).map(l => lancParaMotor(l, titular, ids)) });
-  const gk = group_key(titular), forcar = {}; for (const a of ddas) forcar[a.conta] = gk;
+  // títulos em aberto: do relatório Documentos a pagar enviado aqui (como no app anterior, separando empresa e consórcios);
+  // sem relatório aqui, usa os lançamentos importados na Conciliação Bancária desta empresa
+  const sysArqs = arqs.filter(a => a.tipo === "sys");
+  let sys, forcar = {};
+  if (sysArqs.length) { sys = sysArqs[0]; for (const o of sysArqs.slice(1)) sys.lancamentos.push(...o.lancamentos); }
+  else {
+    sys = novoArquivo("Sistema", "sys", { empresa: titular, lancamentos: lancamentosDe(ids).filter(l => l.natureza === "pagar" && l.venc != null).map(l => lancParaMotor(l, titular, ids)) });
+    const gk = group_key(titular); for (const a of ddas) forcar[a.conta] = gk;
+  }
   const mem = memoria(eid);
   const res = cruzar([sys, ...ddas], mem, forcar);
   ANOT.aplicar("dda", res.linhas, STATUS);

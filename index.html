@@ -1378,7 +1378,7 @@ function montar_dda_tabela(nome, rows, h) {
   const H = rows[h].map(norm);
   const col = rx => H.findIndex(x => rx.test(x));
   const c = { venc: col(/VENC/), valor: col(/^VALOR/), benef: col(/BENEFIC|CEDENTE|FAVORECIDO/), cnpj: col(/CNPJ|CPF/),
-    numdoc: col(/DOCUMENTO|SEU NUM/), linha: col(/LINHA|CODIGO/) };
+    numdoc: col(/DOCUMENTO|SEU NUM/), linha: col(/LINHA|CODIGO/), pagador: col(/^PAGADOR$|RAZAO SOCIAL DO PAGADOR/) };
   const get = (r, k) => (c[k] >= 0 && c[k] < r.length ? r[c[k]] : "");
   let pares = [];
   for (const r of rows.slice(0, h)) for (const cell of r) if (cell != null && cell !== "" && cell !== 0) pares = pares.concat(split_colon(pystr(cell)));
@@ -1387,6 +1387,7 @@ function montar_dda_tabela(nome, rows, h) {
     if (v == null || v === "") continue;
     pares.push(["Linha digitável", get(r, "linha") || "-"], ["Número documento", get(r, "numdoc")], ["Data vencimento", v],
       ["Nome/razão social do beneficiário", get(r, "benef")], ["CPF/CNPJ Beneficiário", get(r, "cnpj")], ["Valor cobrado", get(r, "valor")]);
+    if (c.pagador >= 0) pares.push(["Pagador", get(r, "pagador")]);
   }
   return montar_dda(nome, pares, "Excel");
 }
@@ -1441,6 +1442,14 @@ function ler_linhas(nome, rows) {
   const ext = EXT.detectar(nome, rows);
   if (ext) return ext;
   if (/LINHA DIGITAVEL|CONSULTA DDA|DADOS DO TITULO/.test(cab) && !cab.includes("FORNECEDOR")) {
+    // DDA em formato de tabela (ex.: Sicoob "Consulta DDA": Pagador | Beneficiário | Vencimento | Valor | Número do documento)
+    for (let i = 0; i < Math.min(60, rows.length); i++) {
+      const H = rows[i].map(norm);
+      if (H.some(x => x.startsWith("VENC")) && H.some(x => x.startsWith("VALOR")) && H.some(x => /BENEFIC|CEDENTE|FAVORECIDO/.test(x))) {
+        const r = montar_dda_tabela(nome, rows, i);
+        if (r && r.tipo === "dda") return r;
+      }
+    }
     let pares = [];
     for (const r of rows) {
       const cells = r.filter(c => c != null && pystr(c).trim() !== "");

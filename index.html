@@ -1515,11 +1515,72 @@ function parseCSV(texto, sep) {
 
 function planilhasXLSX(dados) {
   const wb = G.XLSX.read(dados, { type: "array", cellDates: false, cellNF: false, cellText: false });
-  return wb.SheetNames.map(n => {
+  const out = wb.SheetNames.map(n => {
     const ws = wb.Sheets[n];
     const rows = G.XLSX.utils.sheet_to_json(ws, { header: 1, raw: true, defval: null, blankrows: true });
     return rows.map(r => r.map(c => (typeof c === "string" && c === "") ? null : c));
   });
+  out.nomes = wb.SheetNames.slice();
+  return out;
+}
+
+// --------------------------------------------------------------------------- planilha "Extrato Consolidado" (extrato já conciliado à mão + aba OBRA PRIMA)
+// Colunas: DATA | DOCUMENTO | HISTÓRICO | VALOR | DOC. EXATA | CONF. DOC EXATA | OBS. A coluna DOC. EXATA traz o(s) documento(s) do Obra Prima
+// ou uma classificação em texto (MOVIMENTAÇÕES ENTRE CONTAS, APORTE...). O app usa isso como vínculo/status manual e a OBS como comentário.
+function cabecalhoConsolidado(rows) {
+  for (let i = 0; i < Math.min(30, rows.length); i++) {
+    const H = (rows[i] || []).map(norm);
+    if (H.some(x => x === "DATA") && H.some(x => x.includes("HISTORICO")) && H.some(x => /^VALOR/.test(x)) && H.some(x => /^DOC\.? ?EXATA/.test(x))) return i;
+  }
+  return -1;
+}
+function lerConsolidado(nome, planilhas) {
+  const nomes = planilhas.nomes || [];
+  let abas = planilhas.map((rows, i) => ({ rows, nome: nomes[i] || "", h: cabecalhoConsolidado(rows) })).filter(x => x.h >= 0);
+  if (!abas.length) return null;
+  const cons = abas.filter(x => /CONSOLIDADO/.test(norm(x.nome)));
+  if (cons.length) abas = cons.slice(0, 1);
+  const dataCel = v => v instanceof Date || typeof v === "number" ? to_date(v) : (typeof v === "string" && /^\s*\d{1,2}\/\d{1,2}\/\d{4}\s*$/.test(v) ? to_date(v) : null);
+  const movs = [];
+  for (const { rows, h } of abas) {
+    const H = rows[h].map(norm), col = rx => H.findIndex(x => rx.test(x));
+    const c = { data: col(/^DATA$/), doc: col(/^DOCUMENTO$|^DOC$/), hist: col(/HISTORICO/), valor: col(/^VALOR/), dexa: col(/^DOC\.? ?EXATA/), obs: col(/^OBS/) };
+    const g = (r, k) => (c[k] >= 0 && c[k] < r.length ? r[c[k]] : null);
+    let cur = null;
+    for (const r of rows.slice(h + 1)) {
+      if (!r) continue;
+      const d = dataCel(g(r, "data")), hist = sOr(g(r, "hist")).trim(), v = to_money(g(r, "valor")), obs = sOr(g(r, "obs")).trim(), dx = sOr(g(r, "dexa")).trim();
+      if (/^SALDO/.test(norm(hist))) { cur = null; continue; }
+      if (d != null && v != null && hist) {
+        cur = { data: d, doc: sOr(g(r, "doc")).trim(), hist, info: [], valor: v, id: "", conta: "", grupo: "", contraparte: "", contraparte_doc: "", dexa: dx, obs };
+        movs.push(cur);
+      } else if (d == null && v == null && cur && (hist || obs || dx)) {
+        if (hist) { cur.info.push(hist); const m = /^(REM|FAV|PAG|BENEF)[A-Z.]*\s*:\s*(.+)$/i.exec(hist); if (m && !cur.contraparte) cur.contraparte = m[2].trim().slice(0, 120); }
+        if (obs) cur.obs = cur.obs ? `${cur.obs}\n${obs}` : obs;
+        if (dx && !cur.dexa) cur.dexa = dx;
+      } else if (d != null) cur = null;
+    }
+  }
+  if (!movs.length) return null;
+  // aba do Obra Prima no mesmo arquivo
+  let sys = null;
+  for (let i = 0; i < planilhas.length; i++) {
+    if (abas.some(x => x.rows === planilhas[i])) continue;
+    if (cabecalhoConsolidado(planilhas[i]) >= 0) continue;
+    const r = ler_linhas(nome, planilhas[i]);
+    if (r && r.tipo === "sys") { sys = r; break; }
+  }
+  const ds = movs.map(m => m.data);
+  return novoArquivo(nome, "cons", { formato: "Excel", movimentos: movs, sys, periodo: [Math.min(...ds), Math.max(...ds)],
+    lancamentos: sys ? sys.lancamentos : [] });
+}
+// números de documento citados em DOC. EXATA ("016331 / 016332", "016772 ATÉ 016778")
+function docsCitados(txt) {
+  const N = norm(txt), out = [];
+  const rx = /(\d{3,})\s*(?:ATE|A|-)\s*(\d{3,})/g; let m;
+  while ((m = rx.exec(N))) { const a = +m[1], b = +m[2]; if (b > a && b - a <= 60) for (let k = a; k <= b; k++) out.push(String(k)); }
+  for (const t of N.match(/\d{3,}/g) || []) out.push(lstrip0(t));
+  return uniq(out.map(lstrip0).filter(x => x));
 }
 
 async function ler_arquivo(nome, dados) {
@@ -1541,6 +1602,8 @@ async function ler_arquivo(nome, dados) {
       const sep = (texto.split(";").length > texto.split(",").length) ? ";" : ",";
       planilhas = [parseCSV(texto, sep)];
     } else return novoArquivo(nome, "erro", { erro: "Formato não suportado. Use Excel (.xlsx), CSV, OFX ou PDF." });
+    const cons = planilhas.nomes ? lerConsolidado(nome, planilhas) : null;
+    if (cons) return cons;
     let primeiro = null;
     for (const rows of planilhas) {
       const r = ler_linhas(nome, rows);
@@ -4434,6 +4497,83 @@ function importarExtrato(eid, arq, conta_id) {
   return [novos, rep];
 }
 
+// extrato consolidado: grava os movimentos (sem duplicar o que já está no app) e aplica a conciliação feita na planilha
+function statusDoTexto(t) {
+  const N = norm(t);
+  if (/ENTRE CONTAS|TRANSFERENCIA ENTRE/.test(N)) return "mov";
+  if (/APORTE/.test(N)) return "aporte";
+  if (/RESGATE/.test(N)) return "resgate";
+  if (/DISTRIBUI/.test(N)) return "distribuicao";
+  if (/TARIFA|PACOTE|JUROS|IOF|SUBSC|INTEGR/.test(N)) return "tarifa";
+  return "ok";
+}
+function importarConsolidado(eid, arq, conta_id) {
+  const e = empresasTodas().find(x => x.id === eid), eu = usuario_atual().email, q = agora(), grupo = nomesGrupo();
+  G.EMP_CONC = eid;
+  const mem = memoria(eid), vinc = mem.ext_vinculos = mem.ext_vinculos || {};
+  const stm = DB.status_manuais("ext"), com = DB.comentarios("ext");
+  const lancs = DB.consulta("SELECT * FROM lancamentos WHERE empresa_id=? AND natureza='pagar'", [eid]).map(l => Object.assign(l, { pg: fromIso(l.data_pgto) }));
+  const porDoc = new Map();
+  for (const l of lancs) { const k = lstrip0(digits(l.documento || "")); if (k) { if (!porDoc.has(k)) porDoc.set(k, []); porDoc.get(k).push(l); } }
+  const usados = new Set(Object.values(vinc).flat());
+  const idx = new Map();
+  for (const m of DB.consulta("SELECT id, data, valor, documento, conta_id FROM movimentos WHERE empresa_id=? AND origem='extrato'", [eid])) {
+    const k = `${m.conta_id || 0}|${m.data}|${(+m.valor).toFixed(2)}`; if (!idx.has(k)) idx.set(k, []); idx.get(k).push(m);
+  }
+  const tomados = new Set(), r = { novos: 0, rep: 0, vinc: 0, status: 0, coment: 0, naoAchou: 0 };
+  DB.transacao(() => {
+    const seen = new Map();
+    for (const mv of arq.movimentos) {
+      const k = `${conta_id || 0}|${iso(mv.data)}|${mv.valor.toFixed(2)}`, cands = (idx.get(k) || []).filter(x => !tomados.has(x.id));
+      const dm = lstrip0(digits(mv.doc || ""));
+      let hit = cands.find(x => dm && lstrip0(digits(x.documento || "")) === dm) || cands[0];
+      let mid;
+      if (hit) { mid = hit.id; tomados.add(mid); r.rep++; }
+      else {
+        const base = `${conta_id || 0}|${iso(mv.data)}|${mv.doc}|${mv.valor.toFixed(2)}|${norm(mv.hist)}`;
+        seen.set(base, (seen.get(base) || 0) + 1);
+        const info = (mv.info || []).join("\n");
+        const cp = mv.contraparte || ((mv.info || []).find(x => x && norm(x) !== norm(mv.hist)) || "").slice(0, 120);
+        mid = DB.salvar("movimentos", { empresa_id: eid, conta_id, data: iso(mv.data), historico: mv.hist, contraparte: cp, contraparte_doc: "", info, documento: mv.doc || "",
+          valor: mv.valor, classe: classeAuto(mv.hist, info, cp, mv.valor, e ? e.razao : "", grupo), origem: "extrato", ref: `${base}|${seen.get(base)}|cons`, arquivo: arq.nome, criado_em: q, criado_por: eu });
+        tomados.add(mid); r.novos++;
+      }
+      const ch = `m:m${mid}`, dx = (mv.dexa || "").trim();
+      if (dx && !vinc["m" + mid] && !stm[ch]) {
+        const toks = docsCitados(dx);
+        if (toks.length) {
+          const ids = [], falta = [];
+          for (const t of toks) {
+            const cs = (porDoc.get(t) || []).filter(l => !usados.has("L" + l.id));
+            if (!cs.length) { falta.push(t); continue; }
+            cs.sort((a, b) => (a.situacao === "pago" ? 0 : 1) - (b.situacao === "pago" ? 0 : 1) || (a.pg != null ? Math.abs(a.pg - mv.data) : 999) - (b.pg != null ? Math.abs(b.pg - mv.data) : 999)
+              || Math.abs((a.valor_pago || a.valor_liquido || 0) - Math.abs(mv.valor)) - Math.abs((b.valor_pago || b.valor_liquido || 0) - Math.abs(mv.valor)));
+            ids.push("L" + cs[0].id); usados.add("L" + cs[0].id);
+          }
+          if (ids.length) { vinc["m" + mid] = ids; r.vinc++; }
+          if (falta.length) {
+            r.naoAchou += falta.length;
+            const txt = `Planilha Extrato Consolidado: DOC. EXATA ${dx} (não encontrei ${falta.length > 1 ? "os documentos" : "o documento"} ${falta.join(", ")} nos documentos do Obra Prima deste CNPJ).`;
+            if (!(com[ch] || []).some(c => c.texto === txt)) { DB.comentar("ext", ch, txt, eu); r.coment++; }
+          }
+        } else {
+          const st = statusDoTexto(dx);
+          DB.definir_status("ext", ch, st, `Planilha Extrato Consolidado: ${dx}`, eu);
+          if (CLASSE_DO_STATUS[st]) DB.executar("UPDATE movimentos SET classe=? WHERE id=?", [CLASSE_DO_STATUS[st], mid]);
+          r.status++;
+        }
+      }
+      const obs = (mv.obs || "").trim();
+      if (obs && !(com[ch] || []).some(c => c.texto === obs)) { DB.comentar("ext", ch, obs, eu); r.coment++; }
+    }
+    if (arq.periodo && isFinite(arq.periodo[0])) { const cb = DB.ler_config(`extcob:${eid}`, []) || []; const it = { c: conta_id || 0, d0: iso(arq.periodo[0]), d1: iso(arq.periodo[1]), a: arq.nome };
+      if (!cb.some(x => x.c === it.c && x.d0 === it.d0 && x.d1 === it.d1)) { cb.push(it); DB.gravar_config(`extcob:${eid}`, cb); } }
+    gravarMemoria(eid, mem);
+  });
+  sincronizar(eid);
+  return r;
+}
+
 // --------------------------------------------------------------------------- motor de conciliação sobre os dados gravados (mesma lógica do app anterior)
 function lancParaMotor(l, titular, ids) {
   const pm = /(\d+)\s*\/\s*(\d+)/.exec(l.parcela || "");
@@ -4571,6 +4711,7 @@ async function receberArquivos(files, eid) {
   S.imp = { eid, itens: out.map((a, i) => {
     const it = { a, i };
     if (a.tipo === "ext") S.w[`imp_c${i}`] = contaSugerida(eid, a) || 0;
+    if (a.tipo === "cons") { S.w[`imp_c${i}`] = contaSugerida(eid, a) || 0; const obras = uniq(a.lancamentos.map(l => l.obra || "")).sort(); it.obras = obras; S.w[`imp_o${i}`] = obras.filter(o => mapa[o] == null || mapa[o] === eid); }
     if (a.tipo === "sys") { const obras = uniq(a.lancamentos.map(l => l.obra || "")).sort(); it.obras = obras; S.w[`imp_o${i}`] = obras.filter(o => mapa[o] == null || mapa[o] === eid); }
     return it;
   }) };
@@ -4597,18 +4738,33 @@ function dialogoImportacao() {
       h += `<div><span class="tgf sys">DOCUMENTOS A PAGAR</span><b>${esc(a.nome)}</b><span class="sm">${a.lancamentos.length} lançamentos · ${pg} pagos · ${a.lancamentos.length - pg} em aberto</span></div>`;
       h += W.multi(`imp_o${it.i}`, it.obras, { label: "Obras / centros de custo deste CNPJ (as demais não são importadas)", fmt: o => o || "(sem obra)", ph: "Nenhuma obra escolhida" });
       pode = true;
+    } else if (a.tipo === "cons") {
+      const nd = a.movimentos.filter(m => docsCitados(m.dexa || "").length).length, nt = a.movimentos.filter(m => m.dexa && !docsCitados(m.dexa).length).length, no = a.movimentos.filter(m => m.obs).length;
+      h += `<div><span class="tgf ext">EXTRATO CONSOLIDADO</span><b>${esc(a.nome)}</b><span class="sm">${dmy(a.periodo[0])} a ${dmy(a.periodo[1])} · ${a.movimentos.length} movimentos · ${nd} com documento do Obra Prima · ${nt} classificados (entre contas, aporte…) · ${no} com observação${a.sys ? ` · aba Obra Prima com ${a.lancamentos.length} lançamentos` : ""}</span></div>`;
+      h += W.msg("info", "A conciliação que você fez na planilha é aproveitada: a coluna DOC. EXATA vira vínculo com o documento (ou o status, quando é texto) e a coluna OBS vira comentário. O que você já tinha feito no app não é alterado e movimentos que já estavam no app não são duplicados.");
+      h += contas.length ? W.select(`imp_c${it.i}`, [0, ...contas.map(c => c.id)], { label: "Conta bancária deste extrato", fmt: id => id ? rotuloConta(contas.find(c => c.id === id)) : "— escolha a conta —", lazy: true })
+        : W.msg("warn", "Esta empresa não tem conta cadastrada. Os movimentos entram como \"Conta não identificada\". Cadastre a conta em Cadastros › Contas bancárias.");
+      if (a.sys) h += W.multi(`imp_o${it.i}`, it.obras, { label: "Obras / centros de custo deste CNPJ (aba OBRA PRIMA)", fmt: o => o || "(sem obra)", ph: "Nenhuma obra escolhida" });
+      pode = true;
     } else if (a.tipo === "dda") h += `<div><span class="tgf erro">DDA</span><b>${esc(a.nome)}</b><span class="sm">Arquivo de DDA: envie pela tela Conferência DDA.</span></div>`;
     else h += `<div><span class="tgf erro">NÃO RECONHECIDO</span><b>${esc(a.nome)}</b><span class="sm">${esc(a.erro || "")}</span></div>`;
     h += `</div>`;
   }
   h += `<div class="row" style="justify-content:flex-end;margin-top:12px">${W.btn("Cancelar", fecharDialogo)}${W.btn("Importar", () => {
-    let tm = 0, tr = 0, tn = 0, ta = 0;
+    let tm = 0, tr = 0, tn = 0, ta = 0; const cons = [];
     for (const it of im.itens) {
       if (it.a.tipo === "ext") { const [n, r] = importarExtrato(im.eid, it.a, S.w[`imp_c${it.i}`] || null); tm += n; tr += r; }
       if (it.a.tipo === "sys") { const os = S.w[`imp_o${it.i}`] || []; if (os.length) { const [n, u] = importarDocumentos(im.eid, it.a, os); tn += n; ta += u; } }
+      if (it.a.tipo === "cons") {
+        const os = S.w[`imp_o${it.i}`] || [];
+        if (it.a.sys && os.length) { const [n, u] = importarDocumentos(im.eid, it.a.sys, os); tn += n; ta += u; }
+        const r = importarConsolidado(im.eid, it.a, S.w[`imp_c${it.i}`] || null); tm += r.novos; tr += r.rep; cons.push(r);
+      }
     }
     S.dialog = null; S.imp = null;
-    toast([tm || tr ? `${tm} movimento(s) novo(s)${tr ? `, ${tr} já existiam` : ""}` : "", tn || ta ? `${tn} lançamento(s) novo(s), ${ta} atualizado(s)` : ""].filter(x => x).join(" · ") || "Nada importado.");
+    const cv = cons.reduce((a, r) => a + r.vinc, 0), cs = cons.reduce((a, r) => a + r.status, 0), cc = cons.reduce((a, r) => a + r.coment, 0), cn = cons.reduce((a, r) => a + r.naoAchou, 0);
+    toast([tm || tr ? `${tm} movimento(s) novo(s)${tr ? `, ${tr} já existiam` : ""}` : "", tn || ta ? `${tn} lançamento(s) novo(s), ${ta} atualizado(s)` : "",
+      cons.length ? `conciliação da planilha: ${cv} vínculo(s), ${cs} status, ${cc} comentário(s)${cn ? `, ${cn} documento(s) não achado(s) (ficaram como comentário)` : ""}` : ""].filter(x => x).join(" · ") || "Nada importado.");
     rerun();
   }, { kind: "primary", icon: "upload2", dis: !pode })}</div>`;
   return h;

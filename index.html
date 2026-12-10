@@ -3504,6 +3504,7 @@ const NUVEM = (() => {
     lancamentos: ["id"], movimentos: ["id"], saldos: ["conta_id", "data"], vinculos: ["mov_id"], encargos: ["id"], aportes: ["id"], receitas_obra: ["id"], obra_despesas: ["id"],
     comentarios: ["id"], status_manual: ["modulo", "chave"], dda_arquivos: ["empresa_id", "nome"], fechamentos: ["id"] };
   const COM_ID = Object.keys(SYNC).filter(t => SYNC[t][0] === "id" && SYNC[t].length === 1);
+  let recusadas = [];
   let sb = null, canal = null, perfil = null, perfis = new Map(), estado = "offline", pendentesN = 0, enviando = false, deNovo = false, timer = null, erroMsg = "";
   const ouvintes = [];
   const avisar = () => ouvintes.forEach(f => { try { f(); } catch (e) { console.error(e); } });
@@ -3569,6 +3570,7 @@ const NUVEM = (() => {
           }
         }
         DB.executar_bruto("DELETE FROM _fila WHERE n <= ?", [maxN]);
+        if (recusadas.length) { toast(`${recusadas.length} alteração(ões) não foram aceitas pelo servidor (${recusadas[0][0]}: ${recusadas[0][1]}).`); recusadas = []; }
         if (negados.length) { estado = "ok"; toast(`Sem permissão para gravar ${negados.length} alteração(ões): foram desfeitas.`); await recarregar(true); }
       }
       erroMsg = ""; estado = "ok";
@@ -3586,6 +3588,8 @@ const NUVEM = (() => {
     if (!error) return;
     if (rows.length > 1 && /23505|42501|row-level|duplicate/i.test(`${error.code} ${error.message}`)) { for (const r of rows) await enviarLote(t, pk, [r], negados); return; }
     if (/42501|row-level/i.test(`${error.code} ${error.message}`)) { negados.push([t, rows[0]]); return; }
+    // erro do servidor numa linha só (dado inválido, campo grande demais...): não trava a fila inteira; as demais alterações seguem
+    if (rows.length === 1 && error.code && !/^(08|57|53|PGRST3)/.test(error.code)) { console.warn("linha recusada", t, rows[0], error); recusadas.push([t, error.message]); return; }
     if (/23505|duplicate/i.test(`${error.code} ${error.message}`)) {
       // outra pessoa gravou o mesmo item (ex.: o mesmo extrato ao mesmo tempo): fica o dela
       aplicando(true); try { raw().run(`DELETE FROM ${t} WHERE ${pk.map(c => `${c}=?`).join(" AND ")}`, pk.map(c => rows[0][c])); } finally { aplicando(false); }
@@ -3609,6 +3613,13 @@ const NUVEM = (() => {
     if (!silencioso) { estado = "carregando"; avisar(); }
     const dados = {};
     for (const t of Object.keys(SYNC)) dados[t] = await buscarTudo(t);
+    // alterações feitas aqui e ainda não confirmadas pelo servidor continuam valendo (não são apagadas pela carga)
+    const pend = new Map();
+    for (const f of DB.consulta("SELECT DISTINCT tabela, w FROM _fila")) {
+      if (!SYNC[f.tabela]) continue;
+      const r = DB.um(`SELECT * FROM ${f.tabela} WHERE ${f.w}`);
+      pend.set(`${f.tabela}|${f.w}`, { t: f.tabela, w: f.w, r });
+    }
     aplicando(true);
     try {
       raw().exec("BEGIN");
@@ -3617,6 +3628,10 @@ const NUVEM = (() => {
         const cols = colunas(t);
         const st = raw().prepare(`INSERT OR REPLACE INTO ${t}(${cols.join(",")}) VALUES(${cols.map(() => "?").join(",")})`);
         try { for (const r0 of dados[t]) { const r = paraLocal(t, r0); st.run(cols.map(c => r[c] === undefined ? null : typeof r[c] === "boolean" ? +r[c] : r[c])); } } finally { st.free(); }
+      }
+      for (const p of pend.values()) {
+        raw().run(`DELETE FROM ${p.t} WHERE ${p.w}`);
+        if (p.r) { const cols = colunas(p.t).filter(c => c in p.r); raw().run(`INSERT OR REPLACE INTO ${p.t}(${cols.join(",")}) VALUES(${cols.map(() => "?").join(",")})`, cols.map(c => p.r[c])); }
       }
       raw().exec("COMMIT");
     } catch (e) { try { raw().exec("ROLLBACK"); } catch (e2) { /* nada */ } throw e; }
@@ -3629,7 +3644,7 @@ const NUVEM = (() => {
     canal = sb.channel("petros-db");
     canal.on("postgres_changes", { event: "*", schema: "public" }, p => { rtFila.push(p); clearTimeout(rtTimer); rtTimer = setTimeout(aplicarRT, 250); });
     canal.subscribe(async st => {
-      if (st === "SUBSCRIBED") { if (caiu) { caiu = false; try { await enviar(); await recarregar(true); rerun(); } catch (e) { console.warn(e); } } }
+      if (st === "SUBSCRIBED") { if (caiu) { caiu = false; try { await enviar(); for (let i = 0; i < 40 && enviando; i++) await new Promise(r => setTimeout(r, 250)); await recarregar(true); _memo.clear(); rerun(); } catch (e) { console.warn(e); } } }
       else if (st === "CHANNEL_ERROR" || st === "TIMED_OUT" || st === "CLOSED") { caiu = true; estado = "offline"; avisar(); }
     });
   }

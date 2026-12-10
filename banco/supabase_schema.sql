@@ -40,7 +40,8 @@ create or replace function app.pode_editar(eid bigint) returns boolean language 
 $$;
 -- chaves do tipo "mem:12", "ext:12", "fatplan:12": o número final é a empresa
 create or replace function app.empresa_da_chave(chave text) returns bigint language sql immutable as $$
-  select nullif(substring(chave from ':(\d+)$'), '')::bigint
+  -- "mem:123", "dda:123" → 123. Chaves como "d:<linha digitável>" (47 dígitos) não são empresa: devolve nulo em vez de estourar o bigint
+  select case when m ~ '^[0-9]{1,18}$' then m::bigint end from (select substring(chave from ':([0-9]+)$') m) s
 $$;
 create or replace function app.pode_ver_chave(chave text) returns boolean language sql stable as $$
   select app.ativo() and (app.empresa_da_chave(chave) is null or chave ~ '^(fatplan|resplan):' or app.pode_ver(app.empresa_da_chave(chave)))
